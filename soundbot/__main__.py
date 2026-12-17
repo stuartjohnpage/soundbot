@@ -19,6 +19,15 @@ console = logging.StreamHandler()
 console.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
 logger.addHandler(console)
 
+# bot.run() gets log_handler=None below, which drops everything discord.py
+# logs. Keep its voice messages: they are the only record of why a voice
+# connection dropped (the close code) and whether reconnecting worked.
+for name in ("discord.voice_state", "discord.player"):
+    voice_logger = logging.getLogger(name)
+    voice_logger.setLevel(logging.INFO)
+    voice_logger.addHandler(handler)
+    voice_logger.addHandler(console)
+
 if not config.DISCORD_TOKEN:
     raise RuntimeError("DISCORD_TOKEN environment variable is required")
 

@@ -30,6 +30,15 @@ class MixerSource(discord.AudioSource):
         """Signal end-of-stream. read() will return b'' after this."""
         self._stopped = True
 
+    @property
+    def stopped(self) -> bool:
+        """Whether the stream has ended, by stop() or by cleanup().
+
+        discord.py's audio thread calls cleanup() on its way out, so on a
+        mixer nobody stopped this means nothing is reading it any more.
+        """
+        return self._stopped
+
     def reset(self) -> None:
         """Clear stopped state so the mixer can be reused."""
         self._stopped = False
