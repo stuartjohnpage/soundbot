@@ -10,7 +10,7 @@ the cog's own logic, not Discord's dispatcher.
 import asyncio
 import logging
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 import pytest
@@ -20,6 +20,7 @@ from soundbot.bot import (
     DEAD_VOICE_REJOIN_CONNECT_TIMEOUT,
     DEAD_VOICE_REJOIN_WINDOW,
     Soundboard,
+    SoundboardVoiceClient,
     _matches_ref,
     deploy_commands,
     sync_guild_commands,
@@ -168,6 +169,94 @@ class TestPlaySoundTeardownRace:
         # Mixer is intact but no source was added
         assert len(cog.mixers[GUILD_ID]._sources) == 0
         assert cog.store.get("alpha")["play_count"] == 0
+
+
+class TestPlaySoundAfterReconnect:
+    def test_dead_audio_thread_is_replaced(self, tmp_path):
+        """discord.py's audio thread gives up if a reconnect catches it
+        waiting, cleaning up its source on the way out. The client comes back
+        connected with nothing reading the mixer, so adding to it would
+        report success and play nothing."""
+        cog = _make_cog(tmp_path)
+        cog.volume = 0.3
+        _add_sound(cog, "alpha")
+        cog.pcm_cache = PCMCache(decoder=lambda p: b"\x00" * 3840)
+        abandoned = MixerSource()
+        abandoned.cleanup()
+        cog.mixers[GUILD_ID] = abandoned
+        vc = _connected_vc()
+
+        interaction = _make_interaction(voice_client=vc)
+        asyncio.run(cog._play_sound(interaction, "alpha"))
+
+        fresh = cog.mixers[GUILD_ID]
+        assert fresh is not abandoned
+        assert fresh.volume == 0.3
+        assert len(fresh._sources) == 1
+        # stop() first: discord.py still counts the dead thread as playing,
+        # and play() refuses to start over one.
+        assert [c[0] for c in vc.method_calls if c[0] in ("stop", "play")] == [
+            "stop", "play",
+        ]
+        vc.play.assert_called_once_with(fresh)
+
+    def test_live_mixer_is_left_alone(self, tmp_path):
+        cog = _make_cog(tmp_path)
+        _add_sound(cog, "alpha")
+        cog.pcm_cache = PCMCache(decoder=lambda p: b"\x00" * 3840)
+        mixer = MixerSource()
+        cog.mixers[GUILD_ID] = mixer
+        vc = _connected_vc()
+
+        asyncio.run(cog._play_sound(_make_interaction(voice_client=vc), "alpha"))
+
+        assert cog.mixers[GUILD_ID] is mixer
+        vc.play.assert_not_called()
+
+
+class TestSoundboardVoiceClient:
+    def _client(self):
+        client = MagicMock()
+        channel = MagicMock()
+        channel._get_voice_client_key.return_value = (GUILD_ID, "guild_id")
+        with patch.object(SoundboardVoiceClient, "create_connection_state"):
+            vc = SoundboardVoiceClient(client, channel)
+        channel.guild.voice_client = vc
+
+        def deregister(key):
+            channel.guild.voice_client = None
+
+        client._connection._remove_voice_client.side_effect = deregister
+        return vc, client, channel.guild
+
+    def test_cleanup_deregisters_and_announces_once(self):
+        """discord.py calls cleanup() twice for one disconnect()."""
+        vc, client, guild = self._client()
+
+        vc.cleanup()
+        vc.cleanup()
+
+        assert guild.voice_client is None
+        client.dispatch.assert_called_once_with("voice_client_closed", guild)
+
+    def test_late_cleanup_of_a_replaced_client_stays_quiet(self):
+        """Announcing it would take the replacement's mixer down."""
+        vc, client, guild = self._client()
+        guild.voice_client = MagicMock()
+
+        vc.cleanup()
+
+        client.dispatch.assert_not_called()
+
+    def test_connecting_uses_it(self, tmp_path):
+        cog = _make_cog(tmp_path)
+        channel = MagicMock()
+        channel.guild.id = GUILD_ID
+        channel.connect = AsyncMock(return_value=_connected_vc())
+
+        asyncio.run(cog._connect_voice(channel))
+
+        assert channel.connect.await_args.kwargs["cls"] is SoundboardVoiceClient
 
 
 class TestPlaySoundNotInVoice:
@@ -2007,7 +2096,7 @@ class TestRejoinAfterDeadVoice:
         self._reap(cog)
 
         channel.connect.assert_awaited_once_with(
-            timeout=DEAD_VOICE_REJOIN_CONNECT_TIMEOUT
+            cls=SoundboardVoiceClient, timeout=DEAD_VOICE_REJOIN_CONNECT_TIMEOUT
         )
         assert DEAD_VOICE_REJOIN_CONNECT_TIMEOUT < 30.0
 
@@ -2279,7 +2368,7 @@ class TestJoinLeaveReplyDeadline:
             side_effect=lambda *a, **k: order.append("defer")
         )
 
-        async def connect():
+        async def connect(**kwargs):
             order.append("connect")
             return MagicMock()
 
@@ -2599,9 +2688,13 @@ class TestAutoJoinWatchedChannels:
         interaction.guild.name = self.GUILD_NAME if guild_name is None else guild_name
         return interaction
 
-    def _bot_left_voice(self, cog, *, guild_id=GUILD_ID):
-        """Dispatch the bot's own "disconnected from voice" update."""
+    def _bot_left_voice(self, cog, *, guild_id=GUILD_ID, voice_client=None):
+        """Dispatch the bot's own "disconnected from voice" update.
+
+        `voice_client` is the client still registered when it lands, if any.
+        """
         member = MagicMock()
+        member.guild.voice_client = voice_client
         member.id = self.BOT_ID
         member.guild.id = guild_id
         member.guild.name = self.GUILD_NAME
@@ -2851,7 +2944,7 @@ class TestAutoJoinWatchedChannels:
             started = asyncio.Event()
             release = asyncio.Event()
 
-            async def slow_connect():
+            async def slow_connect(**kwargs):
                 started.set()
                 await release.wait()
                 return MagicMock()
@@ -3038,6 +3131,56 @@ class TestAutoJoinWatchedChannels:
         assert deleted == [(42, 1001)]
         assert GUILD_ID not in cog.mixers
         assert GUILD_ID in cog._autojoin_muted_until
+
+    def test_reconnect_leave_keeps_the_mixer_boards_and_autojoin(self, cog, tmp_path):
+        """discord.py reconnects a dropped voice websocket by leaving and
+        rejoining on the same client. Taking that leave for a kick scrapped
+        the mixer of a client that came straight back, and every play then
+        failed until the bot next left."""
+        from soundbot.boards import BoardTracker
+
+        cog.boards = BoardTracker(tmp_path / "boards.json")
+        cog.boards.add(GUILD_ID, channel_id=42, message_id=1001)
+        mixer = MixerSource()
+        cog.mixers[GUILD_ID] = mixer
+
+        self._bot_left_voice(cog, voice_client=_connected_vc())
+
+        assert cog.mixers[GUILD_ID] is mixer
+        assert not mixer.stopped
+        assert cog._autojoin_muted_until == {}
+        assert len(cog.boards.pop_guild(GUILD_ID)) == 1
+
+    def test_client_closing_after_the_leave_is_an_external_exit(self, cog, tmp_path):
+        """A kick's leave update also lands with the client registered; it
+        is discord.py closing the client that tells it from a reconnect."""
+        from soundbot.boards import BoardTracker
+
+        cog.boards = BoardTracker(tmp_path / "boards.json")
+        cog.boards.add(GUILD_ID, channel_id=42, message_id=1001)
+        cog._delete_boards = AsyncMock()
+        mixer = MixerSource()
+        cog.mixers[GUILD_ID] = mixer
+        guild = MagicMock()
+        guild.id = GUILD_ID
+        guild.name = self.GUILD_NAME
+
+        self._bot_left_voice(cog, voice_client=_connected_vc())
+        asyncio.run(cog.on_voice_client_closed(guild))
+
+        assert GUILD_ID not in cog.mixers
+        assert mixer.stopped
+        assert GUILD_ID in cog._autojoin_muted_until
+        cog._delete_boards.assert_awaited_once()
+
+    def test_client_closing_after_our_own_teardown_does_not_mute(self, cog):
+        guild = MagicMock()
+        guild.id = GUILD_ID
+        guild.name = self.GUILD_NAME
+
+        asyncio.run(cog.on_voice_client_closed(guild))
+
+        assert cog._autojoin_muted_until == {}
 
     def test_the_bots_own_arrival_does_not_recurse_into_autojoin(self, cog):
         """The bot joining a watched channel fires its own voice-state
@@ -3468,7 +3611,7 @@ class TestJoinSoundWithAutoJoin:
         member.voice = MagicMock(channel=voice)
         voice.members = [waiting, member]
 
-        async def connect():
+        async def connect(**kwargs):
             vc = _connected_vc()
             vc.channel = voice
             guild.voice_client = vc

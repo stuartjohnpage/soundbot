@@ -59,6 +59,27 @@ class PendingRejoin(NamedTuple):
     deadline: float  # monotonic time to give up at
 
 
+class SoundboardVoiceClient(discord.VoiceClient):
+    """A voice client that announces when discord.py is finished with it.
+
+    The bot's own leave update cannot say whether it is out for good: to
+    reconnect a dropped voice websocket, discord.py leaves and rejoins on
+    the same client, and that leave looks just like a kick. cleanup() only
+    runs when the client really is being discarded.
+    """
+
+    def cleanup(self) -> None:
+        # Checked first because super() deregisters. discord.py can call this
+        # twice for one disconnect, or late for a client already replaced,
+        # and neither may be announced: handlers look the guild's mixer up by
+        # id, and would find the replacement's.
+        guild = self.guild
+        registered = guild.voice_client is self
+        super().cleanup()
+        if registered:
+            self.client.dispatch("voice_client_closed", guild)
+
+
 def classify_import_sound(
     existing_entry: dict | None,
     dest_exists: bool,
@@ -364,13 +385,18 @@ class Soundboard(commands.Cog):
         `timeout` overrides connect()'s own handshake timeout when given.
         """
         if timeout is None:
-            vc = await channel.connect()
+            vc = await channel.connect(cls=SoundboardVoiceClient)
         else:
-            vc = await channel.connect(timeout=timeout)
+            vc = await channel.connect(cls=SoundboardVoiceClient, timeout=timeout)
+        self._start_mixer(vc, channel.guild.id)
+        return vc
+
+    def _start_mixer(self, vc: discord.VoiceClient, guild_id: int) -> MixerSource:
+        """Put a fresh mixer on the air as `guild_id`'s live one."""
         mixer = MixerSource(volume=self.volume)
         vc.play(mixer)
-        self.mixers[channel.guild.id] = mixer
-        return vc
+        self.mixers[guild_id] = mixer
+        return mixer
 
     async def _teardown_voice(
         self, vc: discord.VoiceProtocol, *, force: bool = False
@@ -654,18 +680,40 @@ class Soundboard(commands.Cog):
         before: discord.VoiceState,
         after: discord.VoiceState,
     ) -> None:
-        """Delete the guild's boards, and mute auto-join if this exit was
-        not the bot's own doing.
+        """Clean up after the bot leaves voice, unless it is coming back.
 
-        Every way out — /leave, idle auto-leave, someone disconnecting the
-        bot — arrives as the bot's own voice-state update, so this is the
-        single cleanup trigger. A move between channels (after.channel
-        set) changes nothing: the bot is still in voice to serve its
-        boards.
+        A move between channels (after.channel set) changes nothing: the
+        bot is still in voice to serve its boards.
         """
         if before.channel is None or after.channel is not None:
             return
-        guild_id = member.guild.id
+        guild = member.guild
+        # _teardown_voice drops the mixer first, so one still here means we
+        # did not ask for this leave. While the client is registered that is
+        # either a kick or discord.py reconnecting, and only the client
+        # closing tells them apart: on_voice_client_closed takes it from
+        # there. Cleaning up on a reconnect would leave a connected bot that
+        # can't play anything.
+        if guild.id in self.mixers and guild.voice_client is not None:
+            return
+        await self._clean_up_after_exit(guild)
+
+    @commands.Cog.listener()
+    async def on_voice_client_closed(self, guild: discord.Guild) -> None:
+        """Clean up once discord.py discards a client we did not tear down.
+
+        Dispatched by SoundboardVoiceClient. With no mixer left the exit was
+        our own teardown, or a connect that never got as far as playing, and
+        the bot's leave update covers whatever cleanup that needs.
+        """
+        if guild.id in self.mixers:
+            await self._clean_up_after_exit(guild)
+
+    async def _clean_up_after_exit(self, guild: discord.Guild) -> None:
+        """Delete the guild's boards, and mute auto-join if this exit was
+        not the bot's own doing.
+        """
+        guild_id = guild.id
         # _teardown_voice drops the mixer *before* awaiting the disconnect,
         # so a mixer still parked here means this exit did not come from our
         # own teardown: someone hit Disconnect on the bot, the channel was
@@ -684,7 +732,7 @@ class Soundboard(commands.Cog):
         if stray is not None:
             stray.stop()
             stray.cleanup()
-            self._mute_autojoin(member.guild, time.monotonic())
+            self._mute_autojoin(guild, time.monotonic())
             logger.info(
                 "voice ended outside teardown in guild_id=%s; "
                 "muting auto-join", guild_id,
@@ -995,6 +1043,15 @@ class Soundboard(commands.Cog):
         if mixer is None or not vc.is_connected():
             logger.info("voice torn down during decode, dropping sound=%s", name)
             return "Voice connection lost while loading sound."
+        # discord.py's audio thread can give up during a reconnect, leaving a
+        # connected client that nothing is playing through. stop() clears the
+        # dead thread, which discord.py still counts as playing.
+        if mixer.stopped:
+            logger.info(
+                "audio thread ended in guild_id=%s; restarting it", vc.guild.id
+            )
+            vc.stop()
+            mixer = self._start_mixer(vc, vc.guild.id)
 
         mixer.add(CachedPCMSource(pcm_bytes))
         self.store.increment_play_count(name)
