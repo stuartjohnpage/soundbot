@@ -1,4 +1,9 @@
-discord.py[voice]>=2.4.0
+# Pinned as a pair. discord.py 2.7.1 only asks for davey>=0.1.0, but davey 0.2
+# needs prepare_transition()/execute_transition() calls that 2.7.1 never
+# makes: the bot joins and "plays", and nobody hears it. Move both together,
+# and only to a discord.py release that supports davey 0.2.
+discord.py[voice]==2.7.1
+davey==0.1.6
 python-dotenv>=1.0.0
 fastapi>=0.110.0
 uvicorn>=0.30.0
