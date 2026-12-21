@@ -26,6 +26,22 @@ def _validate_tag(tag: str) -> None:
         )
 
 
+def _parse_uploaded_at(raw: object) -> datetime | None:
+    """An entry's uploaded_at as an aware datetime, or None if unusable.
+
+    The metadata file can be edited by hand, so tolerate missing or
+    malformed dates, and read ones without a timezone as UTC: naive and
+    aware datetimes can't be compared.
+    """
+    if not isinstance(raw, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
 def parse_tags(raw: str | None) -> list[str]:
     """Parse a user-supplied comma-separated tag string into a deduped list.
 
@@ -336,7 +352,7 @@ class SoundStore:
 
     @_locked
     def play_stats(self, top_n: int = 10) -> tuple[int, list[tuple[str, int]]]:
-        """Return (total_plays, top played sounds) for /stats (issue #3).
+        """Return (total_plays, top played sounds) for /stats and /popular.
 
         The top list is [(name, count)] sorted by count desc then name asc,
         capped at top_n; never-played sounds are excluded from it (but a
@@ -352,6 +368,23 @@ class SoundStore:
             key=lambda kv: (-kv[1], kv[0]),
         )[:top_n]
         return total, top
+
+    @_locked
+    def recent_sounds(self, top_n: int = 10) -> list[tuple[str, datetime]]:
+        """Return the most recently added sounds for /recent.
+
+        [(name, added)] sorted newest first then name asc, capped at top_n;
+        sounds without a usable uploaded_at are left out.
+        """
+        dated = [
+            (name, added)
+            for name, entry in self._sounds.items()
+            if (added := _parse_uploaded_at(entry.get("uploaded_at"))) is not None
+        ]
+        # Two stable sorts, since a datetime can't be negated in one key.
+        dated.sort(key=lambda item: item[0])
+        dated.sort(key=lambda item: item[1], reverse=True)
+        return dated[:top_n]
 
     @_locked
     def increment_play_count(self, name: str) -> None:

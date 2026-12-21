@@ -2150,6 +2150,83 @@ class TestStatsCommand:
         assert "4 total plays" in embed.footer.text
 
 
+class TestTopSoundBoards:
+    """/recent and /popular: a ranked list with a play button per sound."""
+
+    @pytest.fixture
+    def cog(self, tmp_path):
+        from soundbot.boards import BoardTracker
+
+        cog = _make_cog(tmp_path)
+        cog.boards = BoardTracker(tmp_path / "boards.json")
+        return cog
+
+    def _run(self, cog, command):
+        """Run a command; returns the (embed, button labels) it posted."""
+        interaction = _make_interaction()
+        interaction.channel_id = 42
+        interaction.followup.send.return_value.id = 1001
+
+        async def go():
+            await command.callback(cog, interaction)
+
+        asyncio.run(go())
+        interaction.followup.send.assert_awaited_once()
+        kwargs = interaction.followup.send.call_args.kwargs
+        return kwargs["embed"], [b.label for b in kwargs["view"].children]
+
+    def test_popular_lists_ranked_sounds_with_buttons(self, cog):
+        for name, plays in {"alpha": 1, "bravo": 3, "silent": 0}.items():
+            _add_sound(cog, name, f"{name}.ogg")
+            for _ in range(plays):
+                cog.store.increment_play_count(name)
+
+        embed, labels = self._run(cog, Soundboard.popular)
+
+        assert embed.title == "Most Popular Sounds"
+        assert embed.description == "1. `bravo` — 3 plays\n2. `alpha` — 1 play"
+        assert labels == ["bravo", "alpha"]
+
+    def test_recent_lists_newest_first_with_relative_dates(self, cog):
+        for name, day in {"older": "01", "newer": "02"}.items():
+            _add_sound(cog, name, f"{name}.ogg")
+            cog.store.get(name)["uploaded_at"] = f"2026-01-{day}T00:00:00+00:00"
+
+        embed, labels = self._run(cog, Soundboard.recent)
+
+        assert embed.title == "Recently Added Sounds"
+        assert embed.description == (
+            "1. `newer` — <t:1767312000:R>\n2. `older` — <t:1767225600:R>"
+        )
+        assert labels == ["newer", "older"]
+
+    @pytest.mark.parametrize("command", [Soundboard.recent, Soundboard.popular])
+    def test_post_is_recorded_for_cleanup(self, cog, command):
+        _add_sound(cog, "alpha")
+        cog.store.increment_play_count("alpha")
+
+        self._run(cog, command)
+
+        assert cog.boards.pop_guild(GUILD_ID) == [(42, 1001)]
+
+    @pytest.mark.parametrize(
+        "command, message",
+        [
+            (Soundboard.recent, "No sounds in the library."),
+            (Soundboard.popular, "No plays recorded yet."),
+        ],
+    )
+    def test_nothing_to_show_replies_privately(self, cog, command, message):
+        interaction = _make_interaction()
+
+        asyncio.run(command.callback(cog, interaction))
+
+        interaction.response.send_message.assert_awaited_once_with(
+            message, ephemeral=True
+        )
+        interaction.followup.send.assert_not_awaited()
+
+
 class TestBoardCleanup:
     """Boards posted by /board are deleted once the bot leaves voice
     (whether by /leave, idle auto-leave, or someone disconnecting it) —

@@ -76,6 +76,8 @@ Create a role in your Discord server called **Soundbot Admin** (or whatever you 
 | `/play <name>` | Play a sound (fuzzy autocomplete) |
 | `/random [category]` | Play a random sound |
 | `/board` | Show clickable button board of all sounds (auto-deleted when the bot leaves voice) |
+| `/recent` | Show the 10 most recently added sounds, with play buttons (auto-deleted like `/board`) |
+| `/popular` | Show the 10 most played sounds, with play buttons (auto-deleted like `/board`) |
 | `/volume <0-100>` | Set playback volume (default: 50) |
 | `/addsound <name> <file> [category] [tags]` | Upload a new sound (sounds over 6.4s are trimmed to the first 6.4s; loudness-normalized and auto-tagged with the server's tag) |
 | `/removesound <name>` | Delete a sound |

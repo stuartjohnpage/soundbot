@@ -52,6 +52,10 @@ DEAD_VOICE_REJOIN_WINDOW = 300.0
 DEAD_VOICE_REJOIN_CONNECT_TIMEOUT = 15.0
 
 
+def _format_plays(count: int) -> str:
+    return f"{count} play{'s' if count != 1 else ''}"
+
+
 class PendingRejoin(NamedTuple):
     """A channel to get back into after its dead voice client was reaped."""
 
@@ -1256,13 +1260,75 @@ class Soundboard(commands.Cog):
         # Defer so we can send multiple followup messages, one per board chunk.
         await interaction.response.defer()
         for embed, view in self._board_pages(sounds):
-            message = await interaction.followup.send(embed=embed, view=view)
-            if interaction.guild_id is not None:
-                self.boards.add(
-                    interaction.guild_id,
-                    channel_id=interaction.channel_id,
-                    message_id=message.id,
-                )
+            await self._send_board(interaction, embed, view)
+
+    async def _send_board(
+        self,
+        interaction: discord.Interaction,
+        embed: discord.Embed,
+        view: "BoardView",
+    ) -> None:
+        """Post one board message and record it for deletion when the bot
+        leaves voice. The interaction must already be deferred."""
+        message = await interaction.followup.send(embed=embed, view=view)
+        if interaction.guild_id is not None:
+            self.boards.add(
+                interaction.guild_id,
+                channel_id=interaction.channel_id,
+                message_id=message.id,
+            )
+
+    async def _send_ranked_board(
+        self,
+        interaction: discord.Interaction,
+        title: str,
+        ranked: list[tuple[str, str]],
+    ) -> None:
+        """Post a numbered list of (sound name, detail) with play buttons."""
+        await interaction.response.defer()
+        lines = [
+            f"{idx}. `{name}` — {detail}"
+            for idx, (name, detail) in enumerate(ranked, start=1)
+        ]
+        embed = discord.Embed(title=title, description="\n".join(lines))
+        await self._send_board(interaction, embed, BoardView(self, ranked))
+
+    @app_commands.command(
+        name="recent", description="Show the 10 most recently added sounds"
+    )
+    @_admin_check()
+    async def recent(self, interaction: discord.Interaction) -> None:
+        recent = self.store.recent_sounds()
+        if not recent:
+            await interaction.response.send_message(
+                "No sounds in the library.", ephemeral=True
+            )
+            return
+        await self._send_ranked_board(
+            interaction,
+            "Recently Added Sounds",
+            [
+                (name, discord.utils.format_dt(added, style="R"))
+                for name, added in recent
+            ],
+        )
+
+    @app_commands.command(
+        name="popular", description="Show the 10 most played sounds"
+    )
+    @_admin_check()
+    async def popular(self, interaction: discord.Interaction) -> None:
+        _, top = self.store.play_stats()
+        if not top:
+            await interaction.response.send_message(
+                "No plays recorded yet.", ephemeral=True
+            )
+            return
+        await self._send_ranked_board(
+            interaction,
+            "Most Popular Sounds",
+            [(name, _format_plays(count)) for name, count in top],
+        )
 
     def _board_pages(self, sounds) -> list[tuple[discord.Embed, "BoardView"]]:
         """One (embed, view) per board message, SOUNDS_PER_BOARD buttons each."""
@@ -1697,7 +1763,7 @@ class Soundboard(commands.Cog):
             )
             return
         lines = [
-            f"{idx}. `{name}` — {count} play{'s' if count != 1 else ''}"
+            f"{idx}. `{name}` — {_format_plays(count)}"
             for idx, (name, count) in enumerate(top, start=1)
         ]
         embed = discord.Embed(
