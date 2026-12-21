@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -1283,3 +1284,64 @@ class TestPlayStats:
         _, top = store.play_stats(top_n=10)
         assert len(top) == 10
         assert top[0] == ("s11", 12)
+
+
+class TestRecentSounds:
+    def _make_store(self, tmp_path, dates: dict):
+        store = SoundStore(
+            metadata_path=tmp_path / "sounds.json",
+            sounds_dir=tmp_path / "sounds",
+        )
+        for name, uploaded_at in dates.items():
+            store.add(name, tmp_path / "sounds" / f"{name}.mp3")
+            store.get(name)["uploaded_at"] = uploaded_at
+        return store
+
+    def test_empty_library(self, tmp_path):
+        assert self._make_store(tmp_path, {}).recent_sounds() == []
+
+    def test_newest_first_with_name_tiebreak(self, tmp_path):
+        store = self._make_store(tmp_path, {
+            "old": "2026-01-01T00:00:00+00:00",
+            "bravo": "2026-03-01T00:00:00+00:00",
+            "alpha": "2026-03-01T00:00:00+00:00",
+        })
+        recent = store.recent_sounds()
+        assert [name for name, _ in recent] == ["alpha", "bravo", "old"]
+        assert recent[2][1] == datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    def test_top_n_cap(self, tmp_path):
+        store = self._make_store(tmp_path, {
+            f"s{i:02d}": f"2026-01-{i + 1:02d}T00:00:00+00:00" for i in range(12)
+        })
+        recent = store.recent_sounds()
+        assert len(recent) == 10
+        assert recent[0][0] == "s11"
+
+    def test_unusable_dates_are_skipped(self, tmp_path):
+        store = self._make_store(tmp_path, {
+            "good": "2026-01-01T00:00:00+00:00",
+            "null": None,
+            "garbage": "yesterday-ish",
+            "absent": "",
+        })
+        del store.get("absent")["uploaded_at"]
+        assert [name for name, _ in store.recent_sounds()] == ["good"]
+
+    def test_date_without_timezone_is_read_as_utc(self, tmp_path):
+        """A hand-edited naive date must not break sorting against aware ones."""
+        store = self._make_store(tmp_path, {
+            "naive": "2026-02-01T00:00:00",
+            "aware": "2026-01-01T00:00:00+00:00",
+        })
+        assert store.recent_sounds()[0] == (
+            "naive", datetime(2026, 2, 1, tzinfo=timezone.utc)
+        )
+
+    def test_rename_keeps_the_added_date(self, tmp_path):
+        store = self._make_store(tmp_path, {
+            "old": "2026-01-01T00:00:00+00:00",
+            "new": "2026-02-01T00:00:00+00:00",
+        })
+        store.rename("old", "renamed")
+        assert [name for name, _ in store.recent_sounds()] == ["new", "renamed"]
